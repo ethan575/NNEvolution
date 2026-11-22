@@ -64,7 +64,9 @@ namespace _3D_Engine.Classes.Scenes
         string logFileName;
         public static int simSpeedMultiplier = 1;
         float dtAfterSimSpeed;
-        private Random rng = new Random();
+        // Repeatable schedule sequence lets ES and evolution be compared on the same tasks.
+        private const int TargetScheduleSeed = 20261119;
+        private readonly Random rng = new Random(TargetScheduleSeed);
 
         private int StepsPerFrame;
 
@@ -72,6 +74,13 @@ namespace _3D_Engine.Classes.Scenes
         private readonly JVector[] phaseTargets = new JVector[TargetPhasesPerGeneration];
 
         private TargetScheduleBank? activeBank;
+        private int episodeIndex;
+        private float[] episodeFitnessSums = Array.Empty<float>();
+        private string[] episodeDiagnostics = Array.Empty<string>();
+        private NeuralNetwork? bestCompletedNetwork;
+        private EvolutionStrategy? evolutionStrategy;
+        private bool useEvolutionStrategy;
+
 
         public SimulationScene(Game game) : base(game)
         {
@@ -104,7 +113,7 @@ namespace _3D_Engine.Classes.Scenes
 
                     if (currentGeneration.ActiveTimeLeft <= 0f)
                     {
-                        PrepareEndGeneration();
+                        FinishEpisode();
                         break; // render & keep window responsive between generations
                     }
 
@@ -136,6 +145,7 @@ namespace _3D_Engine.Classes.Scenes
                         var inputM = scene.ragdollBody.GetBrainInputMatrix();
                         scene.ragdollBody.BrainNNFF(inputM);
                         scene.world.Step(stepDt);
+                        scene.ragdollBody.ObserveSimulationStep(stepDt, liveTargetPos);
                     });
                 }
 
@@ -220,7 +230,7 @@ namespace _3D_Engine.Classes.Scenes
             {
                 if (currentGeneration.Population != null && currentGeneration.Population.Count > 0)
                 {
-                    NeuralNetwork NN = currentGeneration.Population.OrderByDescending(nn => nn.FitnessScore).First();
+                    NeuralNetwork NN = bestCompletedNetwork ?? currentGeneration.Population.OrderByDescending(nn => nn.FitnessScore).First();
 
                     bool wasAllowed = PhysicsServer.AllowedWorldStep;
                     PhysicsServer.AllowedWorldStep = false;
@@ -244,7 +254,7 @@ namespace _3D_Engine.Classes.Scenes
             }
 
             // opening NN file
-            if (game.KeyboardState.IsKeyDown(Keys.LeftControl) && game.keyboardState.IsKeyPressed(Keys.O))
+            if (isFirstSimulationClick && game.KeyboardState.IsKeyDown(Keys.LeftControl) && game.keyboardState.IsKeyPressed(Keys.O))
             {
                 bool wasAllowed = PhysicsServer.AllowedWorldStep;
                 PhysicsServer.AllowedWorldStep = false;
@@ -319,6 +329,9 @@ namespace _3D_Engine.Classes.Scenes
                 {
                     isFirstSimulationClick = false;
                     PhysicsServer.AllowedWorldStep = true;
+                    // Clone constraints from the saved pose, not a pose that may have
+                    // drifted while the simulation was waiting to start.
+                    ForegroundBody.reset();
                     ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
 
                     currentGeneration = new Generation(new List<NeuralNetwork>());
@@ -348,6 +361,17 @@ namespace _3D_Engine.Classes.Scenes
                     AllSimWorlds.ForEach(scene => scene.ragdollBody.Joints.ForEach(joint => joint.Visual.visible = false));
                     AllSimWorlds.ForEach(scene => scene.ragdollBody.Bones.ForEach(bone => bone.Visual.visible = true));
 
+                    useEvolutionStrategy = UiManager.UseEvolutionStrategy;
+                    if (useEvolutionStrategy)
+                    {
+                        evolutionStrategy = new EvolutionStrategy(ForegroundBody.Brain);
+                        currentGeneration = evolutionStrategy.CreatePopulation(populationSize, null);
+                        for (int i = 0; i < AllSimWorlds.Count; i++)
+                            AllSimWorlds[i].ragdollBody.SetBrain(currentGeneration.Population[i]);
+                    }
+                    episodeFitnessSums = new float[AllSimWorlds.Count];
+                    episodeDiagnostics = new string[AllSimWorlds.Count];
+                    episodeIndex = 0;
                     initializeGenTargetSchedule();
                     isSimulationRunning = true;
                 }
@@ -509,55 +533,77 @@ namespace _3D_Engine.Classes.Scenes
             SceneManager.CurrentScene?.AllPhysicsObjects.Clear();
         }
 
+        private void FinishEpisode()
+        {
+            for (int i = 0; i < AllSimWorlds.Count; i++)
+            {
+                var body = AllSimWorlds[i].ragdollBody;
+                body.EndOfGenerationTasks();
+                float fitness = FitnessEval.EvaluateFitness(body);
+                if (!float.IsFinite(fitness)) fitness = -1_000_000f;
+                episodeFitnessSums[i] += fitness;
+                string phases = string.Join(", ", Enumerable.Range(0, body.PhaseProgressMeters.Count)
+                    .Select(p => $"{body.PhaseProgressMeters[p]:F2}/{body.PhaseStartDistances[p]:F2}m " +
+                        $"mean={body.PhaseMeanProgress[p]:F2} arrived={body.PhaseArrivals[p]} " +
+                        $"direction=({body.PhaseTargetOffsets[p].X:F1},{body.PhaseTargetOffsets[p].Z:F1})"));
+                string joints = string.Join(", ", Enumerable.Range(0, body.JointMovementRadians.Length)
+                    .Select(j => $"{j}:actual={body.JointMovementRadians[j]:F1}rad command={body.JointCommandRadians[j]:F1}rad"));
+                episodeDiagnostics[i] += $"  schedule {episodeIndex + 1}: fitness={fitness:F2}, " +
+                    $"distance={body.DistanceTravelled:F2}m, stationary={body.StationarySeconds:F1}s; " +
+                    $"phases [{phases}]; joints [{joints}]\n";
+            }
+
+            episodeIndex++;
+            if (episodeIndex < TargetScheduleBank.SchedulesPerBank)
+            {
+                foreach (var scene in AllSimWorlds) scene.ragdollBody.reset();
+                currentGeneration.ActiveTimeLeft = GenerationDuration;
+                initializeGenTargetSchedule();
+                return;
+            }
+            PrepareEndGeneration();
+        }
+
         public void PrepareEndGeneration()
         {
-            foreach (HeadlessSimulationScene scene in AllSimWorlds)
-            {
-                scene.ragdollBody.EndOfGenerationTasks();
-            }
-
             for (int i = 0; i < AllSimWorlds.Count; i++)
-            {
-                var scene = AllSimWorlds[i];
-                float fitnessScore = FitnessEval.EvaluateFitness(scene.ragdollBody);
-                scene.ragdollBody.Brain.FitnessScore = fitnessScore;
-            }
+                currentGeneration.Population[i].FitnessScore = episodeFitnessSums[i] / TargetScheduleBank.SchedulesPerBank;
 
-            currentGeneration.Population = currentGeneration.Population.OrderByDescending(nn => nn.FitnessScore).ToList();
-            UiManager.UiTexts["BestFitness"] = $"{currentGeneration.Population[0].FitnessScore:F2}";
+            int bestIndex = Enumerable.Range(0, currentGeneration.Population.Count)
+                .OrderByDescending(i => currentGeneration.Population[i].FitnessScore).First();
+            float best = currentGeneration.Population[bestIndex].FitnessScore;
+            float average = currentGeneration.Population.Average(n => n.FitnessScore);
+            bestCompletedNetwork = currentGeneration.Population[bestIndex].Copy();
+            UiManager.UiTexts["BestFitness"] = $"{best:F2}";
+            UiManager.UiTexts["AverageFitness"] = $"{average:F2}";
+            UiManager.FitnessGraphValues.Add(best);
+            UiManager.AvgFitnessGraphValues.Add(average);
 
-            UiManager.FitnessGraphValues.Add(currentGeneration.Population[0].FitnessScore);
-
-            float sum = 0;
-            int num = 0;
-            currentGeneration.Population.ForEach(n =>
-            {
-                sum += n.FitnessScore;
-                num++;
-            });
-            UiManager.AvgFitnessGraphValues.Add(sum / num);
-
-            string log = $"Generation {GenNumber} - Best Fitness: {currentGeneration.Population[0].FitnessScore:F2} \n\n " +
-                $"Weights: \n{string.Join("\n", currentGeneration.Population[0].NetworkWeights.Select(WeightM => WeightM.ToString()))}" +
-                $"Bias: \n{string.Join("\n", currentGeneration.Population[0].ConstructBiasList().Select(BiasM => BiasM.ToString()))}";
-
+            string log = $"Generation {GenNumber} - mode={(useEvolutionStrategy ? "ES" : "evolution")}, " +
+                $"bank={activeBank?.BankId}, scheduleSeed={TargetScheduleSeed}, best={best:F2}, average={average:F2}\n" + episodeDiagnostics[bestIndex];
             TextLogSave.AppendToTextLog(log, $"SAVES/logs/{logFileName}");
 
-            currentGeneration = NNTrainer.EvolveGeneration(currentGeneration.Population);
-            currentGeneration.ActiveTimeLeft = GenerationDuration;
-
-            for (int i = 0; i < AllSimWorlds.Count; i++)
+            if (useEvolutionStrategy && evolutionStrategy != null)
             {
-                var scene = AllSimWorlds[i];
-                scene.ragdollBody.SetBrain(currentGeneration.Population[i]);
+                currentGeneration = evolutionStrategy.Evolve(currentGeneration.Population);
+                NNTrainer.CountEvaluatedGeneration();
             }
-
+            else
+            {
+                currentGeneration = NNTrainer.EvolveGeneration(currentGeneration.Population);
+            }
+            for (int i = 0; i < AllSimWorlds.Count; i++)
+                AllSimWorlds[i].ragdollBody.SetBrain(currentGeneration.Population[i]);
             StartNextGeneration();
         }
 
         public void StartNextGeneration()
         {
             GenNumber++;
+            episodeIndex = 0;
+            episodeFitnessSums = new float[AllSimWorlds.Count];
+            episodeDiagnostics = new string[AllSimWorlds.Count];
+            currentGeneration.ActiveTimeLeft = GenerationDuration;
             UiManager.UiTexts["Generation"] = $"{GenNumber}";
 
             AllSimWorlds.ForEach(scene =>
@@ -578,7 +624,9 @@ namespace _3D_Engine.Classes.Scenes
             // A bank of fixed schedules is pinned for a few generations and then rotated.
             TargetScheduleBank bank = NNTrainer.NextScheduleBank(activeBank, BuildTargetScheduleBank);
             activeBank = bank;
-            JVector[] schedule = bank.Schedules[GenNumber % bank.Schedules.Length];
+            JVector[] schedule = bank.Schedules[episodeIndex];
+            UiManager.UiTexts["Schedule"] = $"{episodeIndex + 1}/{bank.Schedules.Length}";
+            UiManager.UiTexts["Training mode"] = useEvolutionStrategy ? "ES" : "Evolution";
 
             JVector[] resolvedTargets = ResolveTargets(centre, schedule);
 

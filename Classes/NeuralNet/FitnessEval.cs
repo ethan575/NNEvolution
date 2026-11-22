@@ -43,38 +43,17 @@ namespace _3D_Engine.Classes.NeuralNet
 
         public static float EvalMultiPhaseTargetFollowing(RagdollBody ragdoll)
         {
-            // NOTE: progress must be scored *relative to the phase's starting distance*.
-            // Raw metres are dominated by walking speed: a creature that merely drifts fast
-            // in one fixed direction used to out-score one that actually steers towards the
-            // target. Relative progress is bounded to [-1, +1] per phase, so speed alone
-            // can never earn anything and "arrived" always beats "moved a long way".
-            if (ragdoll.PhaseProgressMeters.Count == 0 || ragdoll.PhaseStartDistances.Count == 0)
-            {
-                // Same scale as the per-phase path (at most TargetPhasesPerGeneration units),
-                // so an interrupted generation cannot score ~20x its real value.
-                float relative = EvalProgressToTarget(ragdoll.initialPos, ragdoll.COMPosition, ragdoll.TargetPosition);
-                return 3f * relative;
-            }
-
             float total = 0f;
             int count = Math.Min(ragdoll.PhaseProgressMeters.Count, ragdoll.PhaseStartDistances.Count);
-
             for (int i = 0; i < count; i++)
             {
-                float startDistance = ragdoll.PhaseStartDistances[i];
-                if (startDistance < 1e-3f)
-                {
-                    continue;
-                }
-
-                // -1 = walked directly away from the target, +1 = arrived at it.
-                total += Math.Clamp(ragdoll.PhaseProgressMeters[i] / startDistance, -1f, 1f);
+                float reference = MathF.Max(ragdoll.PhaseStartDistances[i], 1f);
+                float finalProgress = Math.Clamp(ragdoll.PhaseProgressMeters[i] / reference, -1f, 1f);
+                float meanProgress = i < ragdoll.PhaseMeanProgress.Count ? ragdoll.PhaseMeanProgress[i] : 0f;
+                total += 0.5f * finalProgress + 0.5f * meanProgress;
+                if (i < ragdoll.PhaseArrivals.Count && ragdoll.PhaseArrivals[i]) total += 2f;
             }
-
-            // Arrival must dominate everything else. Reaching a target also implies
-            // roughly +1 relative progress, so one arrival is worth about as much as
-            // four phases of perfect-but-unfinished tracking.
-            return total + 4f * ragdoll.PhasesReachedCount;
+            return total;
         }
 
         public static float EvalEnergyUsed(float EnergyUsed, int stepsTaken)

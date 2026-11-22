@@ -144,7 +144,7 @@ namespace _3D_Engine.Classes.NeuralNet
             }
 
             List<NeuralNetwork> sorted = population.OrderByDescending(nn => nn.FitnessScore).ToList();
-            int eliteCount = Math.Clamp(NoEliteNNs, 1, sorted.Count);
+            int eliteCount = Math.Clamp(NoEliteNNs, 1, Math.Max(1, sorted.Count - 1));
             int offspringCount = sorted.Count - eliteCount;
 
             EliteNNs = sorted.Take(eliteCount).Select(nn => 
@@ -157,11 +157,9 @@ namespace _3D_Engine.Classes.NeuralNet
 
             if (offspringCount > 0)
             {
-                // Parents are drawn from a pool that EXCLUDES the elites. Elites are already
-                // copied verbatim into the next generation, so letting them back into the
-                // breeding pool means roughly 30 of 50 slots were near-duplicates of the top
-                // 8 and effective diversity was far lower than the population size suggested.
-                int poolSize = sorted.Count - eliteCount;
+                // Include the elites: copies survive unchanged, while their offspring can
+                // refine them. Tournament selection still leaves room for other parents.
+                int poolSize = sorted.Count;
                 int immigrantCount = offspringCount >= 10 ? 5 : 0;
                 int tunableCount = offspringCount - immigrantCount;
                 int crossoverCount = poolSize >= 2 ? Math.Min(Math.Max(0, tunableCount / 6), tunableCount) : 0;
@@ -180,11 +178,11 @@ namespace _3D_Engine.Classes.NeuralNet
                     NeuralNetwork child;
                     if (i < crossoverCount && poolSize >= 2)
                     {
-                        int p1 = SelectTournamentIndex(eliteCount, poolSize, tournamentSize: 3);
+                        int p1 = SelectTournamentIndex(0, poolSize, tournamentSize: 3);
                         int p2;
                         do
                         {
-                            p2 = SelectTournamentIndex(eliteCount, poolSize, tournamentSize: 3);
+                            p2 = SelectTournamentIndex(0, poolSize, tournamentSize: 3);
                         } while (p2 == p1 && poolSize > 1);
 
                         child = NeuronCrossover(sorted[p1], sorted[p2]);
@@ -193,7 +191,7 @@ namespace _3D_Engine.Classes.NeuralNet
                     }
                     else
                     {
-                        int parentIdx = SelectTournamentIndex(eliteCount, poolSize, tournamentSize: 3);
+                        int parentIdx = SelectTournamentIndex(0, poolSize, tournamentSize: 3);
                         child = sorted[parentIdx].Copy();
 
                         int mutIdx = i - crossoverCount;

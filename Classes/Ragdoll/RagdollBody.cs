@@ -58,6 +58,17 @@ namespace _3D_Engine.Classes.Ragdoll
         public List<float> PhaseStartDistances { get; } = new List<float>();
         public List<float> PhaseTimesToReach { get; } = new List<float>();
         public int PhasesReachedCount { get; private set; } = 0;
+        public List<float> PhaseMeanProgress { get; } = new List<float>();
+        public List<bool> PhaseArrivals { get; } = new List<bool>();
+        public List<JVector> PhaseTargetOffsets { get; } = new List<JVector>();
+        public float DistanceTravelled { get; private set; }
+        public float StationarySeconds { get; private set; }
+        public float[] JointMovementRadians { get; private set; } = Array.Empty<float>();
+        public float[] JointCommandRadians { get; private set; } = Array.Empty<float>();
+        private JVector previousCOM;
+        private float phaseProgress;
+        private float phaseProgressIntegral;
+        private float phaseElapsed;
 
         private JVector phaseStartPos = JVector.Zero;
         private JVector phaseTargetPos = JVector.Zero;
@@ -177,6 +188,10 @@ namespace _3D_Engine.Classes.Ragdoll
             phaseTargetPos = newTargetPosition;
             COMPosition = ComputeCentreOfMass();
             phaseStartPos = COMPosition;
+            previousCOM = COMPosition;
+            phaseProgress = 0f;
+            phaseProgressIntegral = 0f;
+            phaseElapsed = 0f;
             phaseMinHorizontalDist = HorizontalDistance(phaseStartPos, phaseTargetPos);
 
             // Per-phase bookkeeping: arrival and timing have to restart with each phase,
@@ -193,31 +208,17 @@ namespace _3D_Engine.Classes.Ragdoll
         {
             if (!hasActivePhase) return;
 
-            COMPosition = ComputeCentreOfMass();
-            float startDist = HorizontalDistance(phaseStartPos, phaseTargetPos);
-            float endDist = HorizontalDistance(COMPosition, phaseTargetPos);
-
-            // Credit the *closest approach* rather than the end-of-phase position. A
-            // creature that reaches the target and then carries on past it has succeeded at
-            // "get to the target", and scoring the end position instead punished any
-            // creature that overshoots - i.e. it punished exactly the speed we want.
-            float bestDist = MathF.Min(endDist, phaseMinHorizontalDist);
-            float progressMeters = startDist - bestDist;
-
-            PhaseProgressMeters.Add(progressMeters);
-            PhaseStartDistances.Add(startDist);
-
-            bool phaseArrived = bestDist <= ArrivalRadius;
-            if (phaseArrived)
+            // Progress integrates changes caused by the creature, not target motion.
+            // The average rewards remaining near the target; the endpoint discourages
+            // a lucky brief approach followed by drifting away.
+            PhaseTargetOffsets.Add(phaseTargetPos - phaseStartPos);
+            PhaseProgressMeters.Add(phaseProgress);
+            PhaseStartDistances.Add(phaseStartDist);
+            PhaseMeanProgress.Add(phaseElapsed > 0f ? phaseProgressIntegral / phaseElapsed : 0f);
+            PhaseArrivals.Add(phaseReached);
+            if (phaseReached)
             {
                 PhasesReachedCount++;
-                phaseReached = true;
-                // Time to reach the *first* target of the generation, measured in seconds.
-                if (!reached)
-                {
-                    TimeToReachTarget = phaseClock;
-                    reached = true;
-                }
                 PhaseTimesToReach.Add(phaseClock);
             }
             else
@@ -307,29 +308,7 @@ namespace _3D_Engine.Classes.Ragdoll
                 throw new ArgumentException("Input matrix dimensions do not match the expected input layer size.");
             }
 
-            COMPosition = ComputeCentreOfMass();
-            float horizontalDist = HorizontalDistance(COMPosition, TargetPosition);
             ControlSteps++;
-            if (hasActivePhase)
-            {
-                phaseMinHorizontalDist = MathF.Min(phaseMinHorizontalDist, horizontalDist);
-
-                // Per-phase arrival is recorded in FinalizeCurrentPhase so that every phase
-                // reports its own time (and only counts as reached if it really was).
-                if (!phaseReached && horizontalDist <= ArrivalRadius)
-                {
-                    phaseReached = true;
-                    phaseClock = clock - phaseStartClock;
-                }
-            }
-
-            // Keep the brain active after arriving so it continues balancing and following.
-            if (!reached && horizontalDist <= ArrivalRadius)
-            {
-                TimeToReachTarget = clock - phaseStartClock;
-                reached = true;
-            }
-
             Matrix<float> output = Brain.GetNetworkOutput(input);
 
             for (int i = 0; i < Joints.Count; i++)
@@ -341,6 +320,52 @@ namespace _3D_Engine.Classes.Ragdoll
                 Joints[i].HindgeJointConstraint.Motor.TargetVelocity = t;
                 EnergyUsed += MathF.Abs(o);
             }
+        }
+
+        // Called after each physics step using the same live target the controller saw.
+        public void ObserveSimulationStep(float dt, JVector target)
+        {
+            COMPosition = ComputeCentreOfMass();
+            float travelled = HorizontalDistance(previousCOM, COMPosition);
+            DistanceTravelled += travelled;
+            if (travelled < 0.05f * dt) StationarySeconds += dt;
+
+            if (hasActivePhase)
+            {
+                // Compare both positions to the current target so moving the marker does
+                // not by itself earn (or remove) progress.
+                phaseProgress += HorizontalDistance(previousCOM, target) - HorizontalDistance(COMPosition, target);
+                phaseElapsed += dt;
+                float reference = MathF.Max(phaseStartDist, 1f);
+                phaseProgressIntegral += Math.Clamp(phaseProgress / reference, -1f, 1f) * dt;
+                float distance = HorizontalDistance(COMPosition, target);
+                // A phase that starts inside the radius should not give free arrival points.
+                if (!phaseReached && phaseStartDist > ArrivalRadius &&
+                    HorizontalDistance(previousCOM, target) > ArrivalRadius && distance <= ArrivalRadius)
+                {
+                    phaseReached = true;
+                    phaseClock = clock - phaseStartClock;
+                    if (!reached)
+                    {
+                        reached = true;
+                        TimeToReachTarget = phaseClock;
+                    }
+                }
+            }
+
+            if (JointMovementRadians.Length != Joints.Count)
+            {
+                JointMovementRadians = new float[Joints.Count];
+                JointCommandRadians = new float[Joints.Count];
+            }
+            for (int i = 0; i < Joints.Count; i++)
+            {
+                float actual = Joints[i].AngularVelocityRad();
+                float command = Joints[i].HindgeJointConstraint.Motor.TargetVelocity;
+                if (float.IsFinite(actual)) JointMovementRadians[i] += MathF.Abs(actual) * dt;
+                if (float.IsFinite(command)) JointCommandRadians[i] += MathF.Abs(command) * dt;
+            }
+            previousCOM = COMPosition;
         }
 
         /// <summary>
@@ -592,6 +617,14 @@ namespace _3D_Engine.Classes.Ragdoll
             initialPos = initialConfig.COMPosition;
             TimeToReachTarget = 0f;
             reached = false;
+            DistanceTravelled = 0f;
+            StationarySeconds = 0f;
+            JointMovementRadians = new float[Joints.Count];
+            JointCommandRadians = new float[Joints.Count];
+            previousCOM = COMPosition;
+            PhaseTargetOffsets.Clear();
+            PhaseMeanProgress.Clear();
+            PhaseArrivals.Clear();
             PhaseProgressMeters.Clear();
             PhaseStartDistances.Clear();
             PhaseTimesToReach.Clear();

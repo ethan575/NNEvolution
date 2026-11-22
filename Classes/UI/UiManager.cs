@@ -18,6 +18,8 @@ namespace _3D_Engine.Classes.UI
         public static ImGuiController guiController;
         public static Dictionary<string, string> UiTexts = new Dictionary<string, string>();
         public static UiTypes UiMode;
+        // Captured when Tab starts a run. Changing this during a run applies next time.
+        public static bool UseEvolutionStrategy = false;
 
         public static List<float> FitnessGraphValues = new List<float>() { 0 };
         public static List<float> AvgFitnessGraphValues = new List<float>() { 0 };
@@ -60,8 +62,8 @@ namespace _3D_Engine.Classes.UI
                     bestFitnessPlotBuffer = CopyForPlot(FitnessGraphValues, bestFitnessPlotBuffer);
                     avgFitnessPlotBuffer = CopyForPlot(AvgFitnessGraphValues, avgFitnessPlotBuffer);
 
-                    GetPlotRange(bestFitnessPlotBuffer, out float bestMin, out float bestMax);
-                    GetPlotRange(avgFitnessPlotBuffer, out float avgMin, out float avgMax);
+                    // Both plots share an axis so their heights are comparable.
+                    GetPlotRange(bestFitnessPlotBuffer.Concat(avgFitnessPlotBuffer).ToArray(), out float plotMin, out float plotMax);
 
                     ImGui.PlotLines(
                         label: "Best Fitness",
@@ -69,8 +71,8 @@ namespace _3D_Engine.Classes.UI
                         values_count: bestFitnessPlotBuffer.Length,
                         values_offset: 0,
                         overlay_text: "",
-                        scale_min: bestMin,
-                        scale_max: bestMax,
+                        scale_min: plotMin,
+                        scale_max: plotMax,
                         graph_size: new Vector2(0, 100) // 0 width fills available window space
                                            );
                     ImGui.PlotLines(
@@ -79,8 +81,8 @@ namespace _3D_Engine.Classes.UI
                         values_count: avgFitnessPlotBuffer.Length,
                         values_offset: 0,
                         overlay_text: "",
-                        scale_min: avgMin,
-                        scale_max: avgMax,
+                        scale_min: plotMin,
+                        scale_max: plotMax,
                         graph_size: new Vector2(0, 100) // 0 width fills available window space
                                            );
 
@@ -88,6 +90,8 @@ namespace _3D_Engine.Classes.UI
                 }
                 if (ImGui.BeginTabItem("Sim Settings"))
                 {
+                    ImGui.Checkbox("Use experimental ES (next run)", ref UseEvolutionStrategy);
+                    ImGui.Text("Training mode is chosen when the run starts.");
                     if (ImGui.Button("Change Sim Speed")) 
                     {
                         SimulationScene.simSpeedMultiplier = SimulationScene.simSpeedMultiplier == 1 ? 10 : (SimulationScene.simSpeedMultiplier == 10 ? 30 : 1);
