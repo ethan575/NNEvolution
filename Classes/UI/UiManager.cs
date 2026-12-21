@@ -1,3 +1,6 @@
+using _3D_Engine.Classes.Data;
+using _3D_Engine.Classes.NeuralNet;
+using _3D_Engine.Classes.physics;
 using _3D_Engine.Classes.Scenes;
 using _3D_Engine.Classes.Signletons;
 using ImGuiNET;
@@ -19,7 +22,9 @@ namespace _3D_Engine.Classes.UI
         public static Dictionary<string, string> UiTexts = new Dictionary<string, string>();
         public static UiTypes UiMode;
         // Captured when Tab starts a run. Changing this during a run applies next time.
-        public static bool UseEvolutionStrategy = false;
+
+
+        public static bool UseEvolutionStrategy = true;
 
         public static List<float> FitnessGraphValues = new List<float>() { 0 };
         public static List<float> AvgFitnessGraphValues = new List<float>() { 0 };
@@ -91,6 +96,8 @@ namespace _3D_Engine.Classes.UI
                 if (ImGui.BeginTabItem("Sim Settings"))
                 {
                     ImGui.Checkbox("Use experimental ES (next run)", ref UseEvolutionStrategy);
+                    SimulationProperties.simulationScene.useEvolutionStrategy = UseEvolutionStrategy;
+
                     ImGui.Text("Training mode is chosen when the run starts.");
                     if (ImGui.Button("Change Sim Speed")) 
                     {
@@ -103,6 +110,42 @@ namespace _3D_Engine.Classes.UI
 
                     ImGui.Text($"Step per frame: {SimulationScene.simSpeedMultiplier}");
                 }
+
+                if (ImGui.BeginTabItem("Tools"))
+                {
+                    if (ImGui.Button("Save Best Network"))
+                    {
+                        SimulationProperties.simulationScene.saveBestNN();
+                    }
+
+                    if (ImGui.Button("Load Best Network"))
+                    {
+                        SimulationProperties.simulationScene.LoadNNFile();
+                    }
+
+                    if (ImGui.Button("Load Ragdoll"))
+                    {
+                        SimulationProperties.simulationScene.LoadRagdoll();
+                    }
+                    if (ImGui.Button("Start Simulation"))
+                    {
+                        SimulationProperties.simulationScene.SimStart();
+                    }
+
+                    ImGui.EndTabItem();
+                }
+
+                if (ImGui.BeginTabItem("Miscellaneous"))
+                {
+                    if (ImGui.Button("Load Demo Schematic 1"))
+                    {
+                        SimulationProperties.simulationScene.LoadRagdoll("SAVES//walkerSingleTorso.creature");
+                        SimulationProperties.simulationScene.LoadNNFile("SAVES//4 leg training checkpoints//EsPt6.nn");
+                    }
+
+                    ImGui.EndTabItem();
+                }
+                
 
                     ImGui.EndTabBar();
 
@@ -134,6 +177,7 @@ namespace _3D_Engine.Classes.UI
                     break;
 
                 default:
+                    
                     break;
             }
 

@@ -3,8 +3,8 @@ using _3D_Engine.Classes.NeuralNet;
 using _3D_Engine.Classes.Objects;
 using _3D_Engine.Classes.physics;
 using _3D_Engine.Classes.Ragdoll;
+using _3D_Engine.Classes.Signletons;
 using _3D_Engine.Classes.UI;
-using ImGuiNET;
 using Jitter2;
 using Jitter2.Collision.Shapes;
 using Jitter2.Dynamics;
@@ -22,14 +22,11 @@ namespace _3D_Engine.Classes.Scenes
 
         // Target ring. Roughly the distance a walker can cover in one phase
         // (20 s / 3 phases = 6.67 s), so arrivals are actually achievable.
-        private const float TargetRingMinRadius = 12f;
-        private const float TargetRingMaxRadius = 18f;
+        private const float TargetRingMinRadius = 24f;
+        private const float TargetRingMaxRadius = 36f;
         private const float MaxTargetRingExtent = 52f; // keep targets on the floor
 
-        // The cube model is drawn at half scale, so its collider is built at half size too.
-        // This must stay a size, not a shared BoxShape instance: a RigidBodyShape remembers
-        // the body it was attached to, so a cached instance throws "Shape has already been
-        // added to a body." when the next SimulationScene is created.
+        // The cube model is drawn at half scale so collider is built at half size 
         private const float TargetCubeColliderSize = 0.5f;
 
         Game game;
@@ -79,7 +76,10 @@ namespace _3D_Engine.Classes.Scenes
         private string[] episodeDiagnostics = Array.Empty<string>();
         private NeuralNetwork? bestCompletedNetwork;
         private EvolutionStrategy? evolutionStrategy;
-        private bool useEvolutionStrategy;
+        public bool useEvolutionStrategy;
+
+        public static NeuralNetwork BestNN;
+        public static RagdollBody BestBody;
 
 
         public SimulationScene(Game game) : base(game)
@@ -133,7 +133,7 @@ namespace _3D_Engine.Classes.Scenes
                     }
 
                     // Advance the target marker. Kinematic bodies are only integrated by
-                    // World.Step, so without this its velocity would never become movement.
+                    // World.Step so without this its velocity would never become movement
                     TargetWorld.Step(stepDt);
 
                     JVector liveTargetPos = TargetCube.Rbody.Position;
@@ -187,194 +187,23 @@ namespace _3D_Engine.Classes.Scenes
 
             if (game.KeyboardState.IsKeyDown(Keys.LeftControl) && game.keyboardState.IsKeyPressed(Keys.N))
             {
-                if (!isFirstSimulationClick)
-                {
-                    MessageBox.Show("Simulation is already running. Return to BuildScene (Esc) and re-enter to load a different creature.", "Info", MessageBoxButtons.OK);
-                }
-                else
-                {
-                    using (var dialog = new OpenFileDialog())
-                    {
-                        dialog.Filter = "Creature File (*.creature)|*.creature";
-                        dialog.Title = "Select a creature file";
-                        if (dialog.ShowDialog() == DialogResult.OK)
-                        {
-                            string filePath = dialog.FileName;
-
-                            if (ForegroundBody != null)
-                            {
-                                foreach (var b in ForegroundBody.Bones)
-                                {
-                                    b.Visual?.Destroy();
-                                    ForegroundWorld.Remove(b.RB);
-                                }
-                                foreach (var j in ForegroundBody.Joints)
-                                {
-                                    j.destroy();
-                                }
-                                AllSimWorlds.Clear();
-                            }
-
-                            LastLoadedCreature = BuilderSaveReadWrite.BuilderLoadFile(filePath, ForegroundWorld, shader, this);
-                            ForegroundBody = LastLoadedCreature;
-                            ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
-                            brainLoadedFromFile = false;
-
-                            AllSimWorlds.Add(new HeadlessSimulationScene(ForegroundWorld, ForegroundBody));
-                        }
-                    }
-                }
+                LoadRagdoll();
             }
 
             if (game.KeyboardState.IsKeyDown(Keys.LeftControl) && game.keyboardState.IsKeyPressed(Keys.S))
             {
-                if (currentGeneration.Population != null && currentGeneration.Population.Count > 0)
-                {
-                    NeuralNetwork NN = bestCompletedNetwork ?? currentGeneration.Population.OrderByDescending(nn => nn.FitnessScore).First();
-
-                    bool wasAllowed = PhysicsServer.AllowedWorldStep;
-                    PhysicsServer.AllowedWorldStep = false;
-                    using (var dialog = new SaveFileDialog())
-                    {
-                        dialog.Title = "Save NN as";
-                        dialog.Filter = "NN File (*.nn)|*.nn";
-                        dialog.DefaultExt = "nn";
-                        dialog.AddExtension = true;
-                        dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
-
-                        if (dialog.ShowDialog() == DialogResult.OK)
-                        {
-                            string SavePath = dialog.FileName;
-                            NNSaveLoad.SaveNeuralNetwork(NN, SavePath);
-                            Console.WriteLine("Neural Network saved successfully.");
-                        }
-                    }
-                    PhysicsServer.AllowedWorldStep = wasAllowed;
-                }
+                saveBestNN();
             }
 
             // opening NN file
             if (isFirstSimulationClick && game.KeyboardState.IsKeyDown(Keys.LeftControl) && game.keyboardState.IsKeyPressed(Keys.O))
             {
-                bool wasAllowed = PhysicsServer.AllowedWorldStep;
-                PhysicsServer.AllowedWorldStep = false;
-                using (var dialog = new OpenFileDialog())
-                {
-                    dialog.Title = "Open NN file";
-                    dialog.Filter = "NN File (*.nn)|*.nn";
-                    dialog.DefaultExt = "nn";
-                    dialog.AddExtension = true;
-                    dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
-
-                    if (dialog.ShowDialog() == DialogResult.OK)
-                    {
-                        string SavePath = dialog.FileName;
-
-                        try
-                        {
-                            NeuralNetwork loaded = NNSaveLoad.LoadNeuralNetwork(SavePath);
-
-                            if (ForegroundBody != null)
-                            {
-                                ForegroundBody.SetBrain(loaded);
-                                brainLoadedFromFile = true;
-
-                                if (AllSimWorlds.Count > 1)
-                                {
-                                    currentGeneration.Population = new List<NeuralNetwork>(AllSimWorlds.Count) { loaded };
-                                    for (int i = 1; i < AllSimWorlds.Count; i++)
-                                    {
-                                        NeuralNetwork variant = NNTrainer.CreateMutatedVariant(loaded);
-                                        AllSimWorlds[i].ragdollBody.SetBrain(variant);
-                                        currentGeneration.Population.Add(variant);
-                                    }
-                                }
-                                else
-                                {
-                                    currentGeneration.Population = new List<NeuralNetwork> { loaded };
-                                }
-
-                                Console.WriteLine("Neural Network loaded successfully.");
-                            }
-                            else
-                            {
-                                MessageBox.Show("There is no body to attach a brain to.", "Error", MessageBoxButtons.OK);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            MessageBox.Show($"Failed to load neural network: {ex.Message}", "Error", MessageBoxButtons.OK);
-                        }
-                    }
-                }
-                PhysicsServer.AllowedWorldStep = wasAllowed;
+                LoadNNFile();
             }
 
             if (game.KeyboardState.IsKeyPressed(Keys.Tab))
             {
-                if (LastLoadedCreature == null)
-                {
-                    MessageBox.Show("No creature loaded. Please load a creature first.", "Error", MessageBoxButtons.OK);
-                    return;
-                }
-                else if (ForegroundBody.Brain == null)
-                {
-                    int inputCount = ForegroundBody.RequiredInputCount;
-                    int hiddenSize = Math.Max(16, inputCount);
-                    NeuralNetwork newNN = new NeuralNetwork(new int[] { inputCount, hiddenSize, 16, ForegroundBody.Joints.Count });
-                    ForegroundBody.SetBrain(newNN);
-                }
-
-                if (isFirstSimulationClick && LastLoadedCreature != null)
-                {
-                    isFirstSimulationClick = false;
-                    PhysicsServer.AllowedWorldStep = true;
-                    // Clone constraints from the saved pose, not a pose that may have
-                    // drifted while the simulation was waiting to start.
-                    ForegroundBody.reset();
-                    ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
-
-                    currentGeneration = new Generation(new List<NeuralNetwork>());
-                    currentGeneration.ActiveTimeLeft = GenerationDuration;
-                    currentGeneration.Population.Add(ForegroundBody.Brain);
-
-                    for (int i = 0; i < populationSize - 1; i++) // '-1' because the first one is foreground
-                    {
-                        var newWorld = new World();
-
-                        RigidBody floorRB = newWorld.CreateRigidBody();
-                        floorRB.AddShape(new BoxShape(new JVector(120, 1f, 120)));
-                        floorRB.MotionType = MotionType.Static;
-                        floorRB.Position = new JVector(0, -10, 0);
-
-                        RagdollBody newBody = LastLoadedCreature.Clone(newWorld);
-                        NeuralNetwork bgBrain = brainLoadedFromFile
-                            ? NNTrainer.CreateMutatedVariant(ForegroundBody.Brain)
-                            : new NeuralNetwork(ForegroundBody.Brain.LayerDims);
-                        newBody.SetBrain(bgBrain);
-                        newBody.initialPos = newBody.initialConfig.COMPosition;
-
-                        currentGeneration.Population.Add(bgBrain);
-                        AllSimWorlds.Add(new HeadlessSimulationScene(newWorld, newBody));
-                    }
-
-                    AllSimWorlds.ForEach(scene => scene.ragdollBody.Joints.ForEach(joint => joint.Visual.visible = false));
-                    AllSimWorlds.ForEach(scene => scene.ragdollBody.Bones.ForEach(bone => bone.Visual.visible = true));
-
-                    useEvolutionStrategy = UiManager.UseEvolutionStrategy;
-                    if (useEvolutionStrategy)
-                    {
-                        evolutionStrategy = new EvolutionStrategy(ForegroundBody.Brain);
-                        currentGeneration = evolutionStrategy.CreatePopulation(populationSize, null);
-                        for (int i = 0; i < AllSimWorlds.Count; i++)
-                            AllSimWorlds[i].ragdollBody.SetBrain(currentGeneration.Population[i]);
-                    }
-                    episodeFitnessSums = new float[AllSimWorlds.Count];
-                    episodeDiagnostics = new string[AllSimWorlds.Count];
-                    episodeIndex = 0;
-                    initializeGenTargetSchedule();
-                    isSimulationRunning = true;
-                }
+                SimStart();
             }
 
             if (game.KeyboardState.IsKeyPressed(Keys.P))
@@ -403,25 +232,16 @@ namespace _3D_Engine.Classes.Scenes
                 backgroundPopulationHidden = !backgroundPopulationHidden;
             }
 
-            // Manual target nudging lives in ApplyTargetInput, called at the top of Update
-            // before physics runs. Doing it here would let velocity accumulate.
         }
 
         private static World CreateTargetWorld()
         {
             World world = new World();
-            // The marker is always kinematic; never let it fall asleep or the solver will
-            // stop integrating it while a nudge is being applied.
             world.AllowDeactivation = false;
             return world;
         }
 
-        /// <summary>
-        /// Applies the arrow-key target nudge. The marker is kinematic, so it supports
-        /// velocity, and it is isolated in its own world, so moving it cannot shove
-        /// creatures. The velocity is set (not added to) every frame, then cleared in
-        /// <see cref="SetTargetCubePosition"/> at each phase boundary.
-        /// </summary>
+
         private void ApplyTargetInput(float dt)
         {
             if (TargetCube == null)
@@ -492,6 +312,7 @@ namespace _3D_Engine.Classes.Scenes
             // whatever speed it is given. The values are Jitter's defaults, made explicit.
             RB1.Damping = (0.002f, 0.005f);
             TargetCube = new PhysicsObject("convex1", shader, cubeVertex, this, game, RB1, new Vector3(0, 1, 0));
+            TargetCube.Scale(3);
             // Note: the .stl is scaled 2x smaller than its collider, so the marker's visual
             // size stays what it always was on screen; only the collision extent changed.
             TargetCube.setMass(20f);
@@ -502,6 +323,7 @@ namespace _3D_Engine.Classes.Scenes
             IsReady = true;
             PhysicsServer.AllowedWorldStep = false;
             UiManager.UiMode = UiTypes.Simulation;
+            SimulationProperties.simulationScene = this;
         }
 
         public override void destroyScene()
@@ -571,13 +393,18 @@ namespace _3D_Engine.Classes.Scenes
 
             int bestIndex = Enumerable.Range(0, currentGeneration.Population.Count)
                 .OrderByDescending(i => currentGeneration.Population[i].FitnessScore).First();
+
             float best = currentGeneration.Population[bestIndex].FitnessScore;
             float average = currentGeneration.Population.Average(n => n.FitnessScore);
+
             bestCompletedNetwork = currentGeneration.Population[bestIndex].Copy();
             UiManager.UiTexts["BestFitness"] = $"{best:F2}";
             UiManager.UiTexts["AverageFitness"] = $"{average:F2}";
             UiManager.FitnessGraphValues.Add(best);
             UiManager.AvgFitnessGraphValues.Add(average);
+
+            SimulationScene.BestNN = bestCompletedNetwork;
+            SimulationScene.BestBody = ForegroundBody;
 
             string log = $"Generation {GenNumber} - mode={(useEvolutionStrategy ? "ES" : "evolution")}, " +
                 $"bank={activeBank?.BankId}, scheduleSeed={TargetScheduleSeed}, best={best:F2}, average={average:F2}\n" + episodeDiagnostics[bestIndex];
@@ -594,6 +421,13 @@ namespace _3D_Engine.Classes.Scenes
             }
             for (int i = 0; i < AllSimWorlds.Count; i++)
                 AllSimWorlds[i].ragdollBody.SetBrain(currentGeneration.Population[i]);
+
+            if (UiManager.FitnessGraphValues.Count > 50)
+            {
+                UiManager.FitnessGraphValues.RemoveAt(0);
+                UiManager.AvgFitnessGraphValues.RemoveAt(0);
+            }
+
             StartNextGeneration();
         }
 
@@ -620,7 +454,7 @@ namespace _3D_Engine.Classes.Scenes
                 ? ForegroundBody.initialConfig.COMPosition
                 : JVector.Zero;
 
-            // Scores are only comparable between generations if the task is comparable.
+            // Scores are only comparable between generations if the task is comparable
             // A bank of fixed schedules is pinned for a few generations and then rotated.
             TargetScheduleBank bank = NNTrainer.NextScheduleBank(activeBank, BuildTargetScheduleBank);
             activeBank = bank;
@@ -644,12 +478,9 @@ namespace _3D_Engine.Classes.Scenes
             }
         }
 
-        /// <summary>
-        /// Builds a bank of schedules as offsets from the spawn point. Each schedule turns
-        /// the creature through <see cref="TargetPhasesPerGeneration"/> directions that are
-        /// evenly spread around the circle and then shuffled, so the network cannot read a
-        /// fixed turn order off its clock.
-        /// </summary>
+
+        // Build a bank of schedules as offsets from the spawn point
+
         private JVector[][] BuildTargetScheduleBank()
         {
             JVector[][] schedules = new JVector[TargetScheduleBank.SchedulesPerBank][];
@@ -685,10 +516,6 @@ namespace _3D_Engine.Classes.Scenes
 
         private static JVector[] ResolveTargets(JVector centre, JVector[] offsets)
         {
-            // Clamp the *offset length*, not X and Z independently. Independent clamping
-            // pulled targets toward whichever axis was clipped, so an off-centre spawn gave
-            // some world directions a shorter target than others - a stochastic reward for
-            // facing one way, which is what made the population pick a favourite corner.
             float maxOffset = MaxTargetRingExtent - MathF.Max(MathF.Abs(centre.X), MathF.Abs(centre.Z));
             if (maxOffset < 1f) maxOffset = 1f;
 
@@ -718,5 +545,274 @@ namespace _3D_Engine.Classes.Scenes
             TargetCube.setVelocity(Vector3.Zero);
             TargetCube.Rbody.AngularVelocity = JVector.Zero;
         }
+
+        public void LoadRagdoll()
+        {
+            if (!isFirstSimulationClick)
+            {
+                MessageBox.Show("Simulation is already running. Return to BuildScene (Esc) and re-enter to load a different creature.", "Info", MessageBoxButtons.OK);
+            }
+            else
+            {
+                using (var dialog = new OpenFileDialog())
+                {
+                    dialog.Filter = "Creature File (*.creature)|*.creature";
+                    dialog.Title = "Select a creature file";
+                    if (dialog.ShowDialog() == DialogResult.OK)
+                    {
+                        string filePath = dialog.FileName;
+
+                        if (ForegroundBody != null)
+                        {
+                            foreach (var b in ForegroundBody.Bones)
+                            {
+                                b.Visual?.Destroy();
+                                ForegroundWorld.Remove(b.RB);
+                            }
+                            foreach (var j in ForegroundBody.Joints)
+                            {
+                                j.destroy();
+                            }
+                            AllSimWorlds.Clear();
+                        }
+
+                        LastLoadedCreature = BuilderSaveReadWrite.BuilderLoadFile(filePath, ForegroundWorld, shader, this);
+                        ForegroundBody = LastLoadedCreature;
+                        ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
+                        brainLoadedFromFile = false;
+
+                        AllSimWorlds.Add(new HeadlessSimulationScene(ForegroundWorld, ForegroundBody));
+                    }
+                }
+            }
+        }
+
+        public void LoadRagdoll(string FilePath)
+        {
+            if (!isFirstSimulationClick)
+            {
+                MessageBox.Show("Simulation is already running. Return to BuildScene (Esc) and re-enter to load a different creature.", "Info", MessageBoxButtons.OK);
+            }
+            else
+            {
+                if (ForegroundBody != null)
+                {
+                    foreach (var b in ForegroundBody.Bones)
+                    {
+                        b.Visual?.Destroy();
+                        ForegroundWorld.Remove(b.RB);
+                    }
+                    foreach (var j in ForegroundBody.Joints)
+                    {
+                        j.destroy();
+                    }
+                    AllSimWorlds.Clear();
+                }
+
+                LastLoadedCreature = BuilderSaveReadWrite.BuilderLoadFile(FilePath, ForegroundWorld, shader, this);
+                ForegroundBody = LastLoadedCreature;
+                ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
+                brainLoadedFromFile = false;
+
+                AllSimWorlds.Add(new HeadlessSimulationScene(ForegroundWorld, ForegroundBody));
+            }   
+        }
+
+        public void LoadNNFile()
+        {
+            bool wasAllowed = PhysicsServer.AllowedWorldStep;
+            PhysicsServer.AllowedWorldStep = false;
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Open NN file";
+                dialog.Filter = "NN File (*.nn)|*.nn";
+                dialog.DefaultExt = "nn";
+                dialog.AddExtension = true;
+                dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
+
+                if (dialog.ShowDialog() == DialogResult.OK)
+                {
+                    string SavePath = dialog.FileName;
+
+                    try
+                    {
+                        NeuralNetwork loaded = NNSaveLoad.LoadNeuralNetwork(SavePath);
+
+                        if (ForegroundBody != null)
+                        {
+                            ForegroundBody.SetBrain(loaded);
+                            brainLoadedFromFile = true;
+
+                            if (AllSimWorlds.Count > 1)
+                            {
+                                currentGeneration.Population = new List<NeuralNetwork>(AllSimWorlds.Count) { loaded };
+                                for (int i = 1; i < AllSimWorlds.Count; i++)
+                                {
+                                    NeuralNetwork variant = NNTrainer.CreateMutatedVariant(loaded);
+                                    AllSimWorlds[i].ragdollBody.SetBrain(variant);
+                                    currentGeneration.Population.Add(variant);
+                                }
+                            }
+                            else
+                            {
+                                currentGeneration.Population = new List<NeuralNetwork> { loaded };
+                            }
+
+                            Console.WriteLine("Neural Network loaded successfully.");
+                        }
+                        else
+                        {
+                            MessageBox.Show("There is no body to attach a brain to.", "Error", MessageBoxButtons.OK);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show($"Failed to load neural network: {ex.Message}", "Error", MessageBoxButtons.OK);
+                    }
+                }
+            }
+            PhysicsServer.AllowedWorldStep = wasAllowed;
+        }
+
+        public void LoadNNFile(string filePath)
+        {
+            bool wasAllowed = PhysicsServer.AllowedWorldStep;
+            PhysicsServer.AllowedWorldStep = false;
+
+            try
+            {
+                NeuralNetwork loaded = NNSaveLoad.LoadNeuralNetwork(filePath);
+
+                if (ForegroundBody != null)
+                {
+                    ForegroundBody.SetBrain(loaded);
+                    brainLoadedFromFile = true;
+
+                    if (AllSimWorlds.Count > 1)
+                    {
+                        currentGeneration.Population = new List<NeuralNetwork>(AllSimWorlds.Count) { loaded };
+                        for (int i = 1; i < AllSimWorlds.Count; i++)
+                        {
+                            NeuralNetwork variant = NNTrainer.CreateMutatedVariant(loaded);
+                            AllSimWorlds[i].ragdollBody.SetBrain(variant);
+                            currentGeneration.Population.Add(variant);
+                        }
+                    }
+                    else
+                    {
+                        currentGeneration.Population = new List<NeuralNetwork> { loaded };
+                    }
+
+                    Console.WriteLine("Neural Network loaded successfully.");
+                }
+                else
+                {
+                    MessageBox.Show("There is no body to attach a brain to.", "Error", MessageBoxButtons.OK);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Failed to load neural network: {ex.Message}", "Error", MessageBoxButtons.OK);
+            }
+
+
+            PhysicsServer.AllowedWorldStep = wasAllowed;
+        }
+
+        public void saveBestNN()
+        {
+            if (currentGeneration.Population != null && currentGeneration.Population.Count > 0)
+            {
+                NeuralNetwork NN = bestCompletedNetwork ?? currentGeneration.Population.OrderByDescending(nn => nn.FitnessScore).First();
+
+                bool wasAllowed = PhysicsServer.AllowedWorldStep;
+                PhysicsServer.AllowedWorldStep = false;
+                using (var dialog = new SaveFileDialog())
+                {
+                    dialog.Title = "Save NN as";
+                    dialog.Filter = "NN File (*.nn)|*.nn";
+                    dialog.DefaultExt = "nn";
+                    dialog.AddExtension = true;
+                    dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
+
+                    if (dialog.ShowDialog() == DialogResult.OK)
+                    {
+                        string SavePath = dialog.FileName;
+                        NNSaveLoad.SaveNeuralNetwork(NN, SavePath);
+                        Console.WriteLine("Neural Network saved successfully.");
+                    }
+                }
+                PhysicsServer.AllowedWorldStep = wasAllowed;
+            }
+        }
+
+        public void SimStart()
+        {
+            if (LastLoadedCreature == null)
+            {
+                MessageBox.Show("No creature loaded. Please load a creature first.", "Error", MessageBoxButtons.OK);
+                return;
+            }
+            else if (ForegroundBody.Brain == null)
+            {
+                int inputCount = ForegroundBody.RequiredInputCount;
+                int hiddenSize = Math.Max(16, inputCount);
+                NeuralNetwork newNN = new NeuralNetwork(new int[] { inputCount, hiddenSize, 16, ForegroundBody.Joints.Count });
+                ForegroundBody.SetBrain(newNN);
+            }
+
+            if (isFirstSimulationClick && LastLoadedCreature != null)
+            {
+                isFirstSimulationClick = false;
+                PhysicsServer.AllowedWorldStep = true;
+                // Clone constraints from the saved pose, not a pose that may have
+                // drifted while the simulation was waiting to start.
+                ForegroundBody.reset();
+                ForegroundBody.initialPos = ForegroundBody.initialConfig.COMPosition;
+
+                currentGeneration = new Generation(new List<NeuralNetwork>());
+                currentGeneration.ActiveTimeLeft = GenerationDuration;
+                currentGeneration.Population.Add(ForegroundBody.Brain);
+
+                for (int i = 0; i < populationSize - 1; i++) // '-1' because the first one is foreground
+                {
+                    var newWorld = new World();
+
+                    RigidBody floorRB = newWorld.CreateRigidBody();
+                    floorRB.AddShape(new BoxShape(new JVector(120, 1f, 120)));
+                    floorRB.MotionType = MotionType.Static;
+                    floorRB.Position = new JVector(0, -10, 0);
+
+                    RagdollBody newBody = LastLoadedCreature.Clone(newWorld);
+                    NeuralNetwork bgBrain = brainLoadedFromFile
+                        ? NNTrainer.CreateMutatedVariant(ForegroundBody.Brain)
+                        : new NeuralNetwork(ForegroundBody.Brain.LayerDims);
+                    newBody.SetBrain(bgBrain);
+                    newBody.initialPos = newBody.initialConfig.COMPosition;
+
+                    currentGeneration.Population.Add(bgBrain);
+                    AllSimWorlds.Add(new HeadlessSimulationScene(newWorld, newBody));
+                }
+
+                AllSimWorlds.ForEach(scene => scene.ragdollBody.Joints.ForEach(joint => joint.Visual.visible = false));
+                AllSimWorlds.ForEach(scene => scene.ragdollBody.Bones.ForEach(bone => bone.Visual.visible = true));
+
+                useEvolutionStrategy = UiManager.UseEvolutionStrategy;
+                if (useEvolutionStrategy)
+                {
+                    evolutionStrategy = new EvolutionStrategy(ForegroundBody.Brain);
+                    currentGeneration = evolutionStrategy.CreatePopulation(populationSize, null);
+                    for (int i = 0; i < AllSimWorlds.Count; i++)
+                        AllSimWorlds[i].ragdollBody.SetBrain(currentGeneration.Population[i]);
+                }
+                episodeFitnessSums = new float[AllSimWorlds.Count];
+                episodeDiagnostics = new string[AllSimWorlds.Count];
+                episodeIndex = 0;
+                initializeGenTargetSchedule();
+                isSimulationRunning = true;
+            }
+        }
+
+
     }
 }

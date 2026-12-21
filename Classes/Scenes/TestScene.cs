@@ -1,4 +1,6 @@
-﻿using _3D_Engine.Classes.Objects;
+﻿using _3D_Engine.Classes.Data;
+using _3D_Engine.Classes.NeuralNet;
+using _3D_Engine.Classes.Objects;
 using _3D_Engine.Classes.physics;
 using _3D_Engine.Classes.Ragdoll;
 using Jitter2;
@@ -8,255 +10,478 @@ using Jitter2.LinearMath;
 using Keys = OpenTK.Windowing.GraphicsLibraryFramework.Keys;
 using Vector3 = OpenTK.Mathematics.Vector3;
 
-
-// implement a simulation scene that inherits from the base Scene class
-// this can be used to add objects and logic specific to a simulation, such as physics or AI updates
-
 namespace _3D_Engine.Classes.Scenes
 {
     public class TestScene : Scene
     {
         Game game;
-
-        WorldObject jointMesh;
-        WorldObject boneMesh;
-        WorldObject boneMesh2;
+        Shader shader;
 
         PhysicsObject floor;
+        PhysicsObject TargetCube;
 
-        PhysicsObject convex1;
-        PhysicsObject convex2;
-
-        // jitter physics world
+        // Creature and floor physics
         World world = new World();
+        List<HeadlessSimulationScene> worlds = new List<HeadlessSimulationScene>();
 
-        Shader shader;
-        PhysicsServer physicsServer;
+        // The target has its own world so the creature cannot push it
+        World targetWorld = new World();
 
-        RagdollBody r1;
-        Bone bone1;
-        Joint joint1;
+        RagdollBody body;
 
+        int TestPopulation = 20;
+
+        bool isTesting = false;
 
         public TestScene(Game game) : base(game)
         {
             shader = game.shader;
             this.game = game;
 
-            physicsServer = new PhysicsServer();
-
-            //world.SubstepCount = 4;
-
             createScene();
-
         }
 
         public override void Update(float dt)
         {
-            // Implement simulation-specific update logic (e.g., physics, AI)
-            // This method will be called in the main update loop of the game
-
-            physicsServer.Update(dt, world);
-
             if (game.KeyboardState.IsKeyPressed(Keys.Escape))
             {
                 SceneManager.LoadScene(new BuildScene(game));
                 return;
-                //convex2.Destroy();
-                //convex2 = null;
-
             }
 
-            if (game.KeyboardState.IsKeyDown(Keys.P))
+            // Ctrl+N load a creature
+            if (game.KeyboardState.IsKeyDown(Keys.LeftControl) &&
+                game.KeyboardState.IsKeyPressed(Keys.N))
             {
-                Console.WriteLine(convex2.Name);
-            }
+                if (body != null)
+                {
+                    MessageBox.Show(
+                        "Press Backspace to remove the current creature first.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else
+                {
+                    using (var dialog = new OpenFileDialog())
+                    {
+                        dialog.Title = "Open creature file";
+                        dialog.Filter = "Creature File (*.creature)|*.creature";
+                        dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
+
+                        if (dialog.ShowDialog() == DialogResult.OK)
+                        {
+                            try
+                            {
+                                body = BuilderSaveReadWrite.BuilderLoadFile(
+                                    dialog.FileName,
+                                    world,
+                                    shader,
+                                    this
+                                );
+
+                                body.initialPos = body.initialConfig.COMPosition;
+                                worlds[0].ragdollBody = body;
+
+                                // Use the same self-collision filter as training
+                                world.BroadPhaseFilter = new RagdollSelfCollisionFilter(
+                                    body.Bones,
+                                    body.Joints
+                                );
 
 
-            float u = 0.5f;
 
-            if (!game.KeyboardState.IsKeyDown(Keys.Q) && !game.KeyboardState.IsKeyDown(Keys.E))
-            {
-                joint1.HindgeJointConstraint.Motor.TargetVelocity = 0f;
-                joint1.FreeJoint();
-            }
+                                foreach (Joint joint in body.Joints)
+                                {
+                                    joint.Visual.visible = false;
+                                }
 
-            if (game.KeyboardState.IsKeyDown(Keys.Q))
-            {
-                //bone1.RB.Torque = JVector.UnitZ*5000;
-                //joint1.TorqueToTargetAngle(MathF.PI / 2);
-                joint1.HindgeJointConstraint.Motor.TargetVelocity = 40;
-
-            }
-            if (game.KeyboardState.IsKeyDown(Keys.E))
-            {
-                //bone1.RB.Torque = -JVector.UnitZ * 5000;
-                //joint1.TorqueToTargetAngle(-MathF.PI / 2);
-                joint1.HindgeJointConstraint.Motor.TargetVelocity = -40;
-
+                                Console.WriteLine("Creature loaded successfully.");
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show(
+                                    $"Failed to load creature: {ex.Message}",
+                                    "Error",
+                                    MessageBoxButtons.OK
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
-            if (game.keyboardState.IsKeyDown(Keys.P))
+            // Ctrl+O: load a neural network
+            if (game.KeyboardState.IsKeyDown(Keys.LeftControl) &&
+                game.KeyboardState.IsKeyPressed(Keys.O))
             {
-                r1.ApplyForce(JVector.UnitY * 200);
+                if (body == null)
+                {
+                    MessageBox.Show(
+                        "Load a creature first.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else if (isTesting)
+                {
+                    MessageBox.Show(
+                        "Press Tab to stop the test before loading a network.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else
+                {
+                    using (var dialog = new OpenFileDialog())
+                    {
+                        dialog.Title = "Open NN file";
+                        dialog.Filter = "NN File (*.nn)|*.nn";
+                        dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
+
+                        if (dialog.ShowDialog() == DialogResult.OK)
+                        {
+                            try
+                            {
+                                NeuralNetwork loaded =
+                                    NNSaveLoad.LoadNeuralNetwork(dialog.FileName);
+
+                                // SetBrain checks that the network dimensions
+                                // match this creature's joint count
+                                body.SetBrain(loaded);
+
+                                Console.WriteLine("Neural network loaded successfully.");
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show(
+                                    $"Failed to load neural network: {ex.Message}",
+                                    "Error",
+                                    MessageBoxButtons.OK
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
-            if (game.KeyboardState.IsKeyDown(Keys.W))
+            // Ctrl+S: save the network
+            // Ctrl+Shift+S: save the creature
+            if (game.KeyboardState.IsKeyDown(Keys.LeftControl) &&
+                game.KeyboardState.IsKeyPressed(Keys.S))
             {
-                convex2.changeVelociy(Vector3.UnitZ * u);
+                bool saveCreature =
+                    game.KeyboardState.IsKeyDown(Keys.LeftShift) ||
+                    game.KeyboardState.IsKeyDown(Keys.RightShift);
+
+                if (body == null)
+                {
+                    MessageBox.Show(
+                        "Load a creature first.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else if (saveCreature && isTesting)
+                {
+                    MessageBox.Show(
+                        "Press Tab to stop and reset the creature before saving it.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else if (!saveCreature && body.Brain == null)
+                {
+                    MessageBox.Show(
+                        "Load a neural network first.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else
+                {
+                    using (var dialog = new SaveFileDialog())
+                    {
+                        dialog.Title = saveCreature
+                            ? "Save creature file"
+                            : "Save NN file";
+
+                        dialog.Filter = saveCreature
+                            ? "Creature File (*.creature)|*.creature"
+                            : "NN File (*.nn)|*.nn";
+
+                        dialog.DefaultExt = saveCreature ? "creature" : "nn";
+                        dialog.AddExtension = true;
+                        dialog.InitialDirectory = System.IO.Directory.GetCurrentDirectory();
+
+                        if (dialog.ShowDialog() == DialogResult.OK)
+                        {
+                            try
+                            {
+                                if (saveCreature)
+                                {
+                                    BuilderSaveReadWrite.BuilderSaveFile(
+                                        dialog.FileName,
+                                        body
+                                    );
+                                }
+                                else
+                                {
+                                    NNSaveLoad.SaveNeuralNetwork(
+                                        body.Brain,
+                                        dialog.FileName
+                                    );
+                                }
+
+                                Console.WriteLine("File saved successfully.");
+                            }
+                            catch (Exception ex)
+                            {
+                                MessageBox.Show(
+                                    $"Failed to save file: {ex.Message}",
+                                    "Error",
+                                    MessageBoxButtons.OK
+                                );
+                            }
+                        }
+                    }
+                }
             }
-            if (game.KeyboardState.IsKeyDown(Keys.S))
+
+            // Backspace: remove the creature so another can be loaded
+            if (game.KeyboardState.IsKeyPressed(Keys.Backspace) && body != null)
             {
-                convex2.changeVelociy(-Vector3.UnitZ * u);
+                isTesting = false;
+
+                // Remove constraints before removing their bodies
+                foreach (Joint joint in body.Joints)
+                {
+                    joint.destroy();
+                }
+
+                foreach (Bone bone in body.Bones)
+                {
+                    bone.Visual?.Destroy();
+                    world.Remove(bone.RB);
+                }
+
+                body = null;
             }
-            if (game.KeyboardState.IsKeyDown(Keys.A))
+
+            // Tab: start the test, or stop and reset it
+            if (game.KeyboardState.IsKeyPressed(Keys.Tab))
             {
-                convex2.changeVelociy(-Vector3.UnitX * u);
+                if (body == null || body.Brain == null)
+                {
+                    MessageBox.Show(
+                        "Load a creature and a neural network first.",
+                        "Info",
+                        MessageBoxButtons.OK
+                    );
+                }
+                else if (isTesting)
+                {
+                    isTesting = false;
+                    body.reset();
+                }
+                else
+                {
+                    body.reset();
+
+                    // Sets the initial target distance used by the network input
+                    body.StartTargetPhase(TargetCube.Rbody.Position);
+
+                    for (int i = 0; i < TestPopulation - 1; i++) // '-1' because the first one is foreground
+                    {
+                        var newWorld = new World();
+
+                        RigidBody floorRB = newWorld.CreateRigidBody();
+                        floorRB.AddShape(new BoxShape(new JVector(120, 1f, 120)));
+                        floorRB.MotionType = MotionType.Static;
+                        floorRB.Position = new JVector(0, -10, 0);
+
+                        RagdollBody newBody = body.Clone(newWorld);
+                        NeuralNetwork bgBrain = body.Brain.Copy();
+                        newBody.SetBrain(bgBrain);
+                        newBody.initialPos = newBody.initialConfig.COMPosition;
+
+                        worlds.Add(new HeadlessSimulationScene(newWorld, newBody));
+                    }
+
+                    PhysicsServer.AllowedWorldStep = true;
+                    isTesting = true;
+                }
             }
-            if (game.KeyboardState.IsKeyDown(Keys.D))
+
+            float stepDt = MathF.Min(dt, 1f / 30f);
+
+            // Move the target with the arrow keys
+            float targetSpeed = 8f;
+            JVector targetPosition = TargetCube.Rbody.Position;
+
+            if (game.KeyboardState.IsKeyDown(Keys.Up))
             {
-                convex2.changeVelociy(Vector3.UnitX * u);
+                targetPosition.Z += targetSpeed * stepDt;
             }
 
             if (game.KeyboardState.IsKeyDown(Keys.Down))
             {
-                convex2.changeVelociy(-Vector3.UnitY * u);
+                targetPosition.Z -= targetSpeed * stepDt;
             }
-            if (game.KeyboardState.IsKeyDown(Keys.Up))
+
+            if (game.KeyboardState.IsKeyDown(Keys.Left))
             {
-                convex2.changeVelociy(Vector3.UnitY * u);
+                targetPosition.X -= targetSpeed * stepDt;
             }
 
-            if (game.KeyboardState.IsKeyDown(Keys.R))
+            if (game.KeyboardState.IsKeyDown(Keys.Right))
             {
-                convex1.setPosition(5f, 3f, 20f);
-                convex1.velocity = Vector3.Zero;
+                targetPosition.X += targetSpeed * stepDt;
+            }
 
-                convex2.setPosition(5, 0, 20f);
-                convex2.velocity = Vector3.Zero;
+            TargetCube.setPosition(
+                targetPosition.X,
+                targetPosition.Y,
+                targetPosition.Z
+            );
 
+            if (isTesting &&
+                body != null &&
+                PhysicsServer.AllowedWorldStep &&
+                stepDt > 0f)
+            {
+                // Update the network before stepping physics
+                body.AdvanceSimulationClock(stepDt);
+                body.TargetPosition = TargetCube.Rbody.Position;
+
+                var input = body.GetBrainInputMatrix();
+                body.BrainNNFF(input);
+
+                //for (int i = 0; i < 10; i++)
+                //    world.Step(stepDt);
+
+                for (int i = 0; i < 10; i++)
+                {
+                    for (int j = 0; j < worlds.Count; j++)
+                        worlds[j].world.Step(stepDt);
+                }
 
             }
 
+            // Update the floor and target visual positions
+            foreach (PhysicsObject obj in AllPhysicsObjects)
+            {
+                obj.Update(dt);
+            }
         }
+
         public override void OnFrameRender(float dt)
         {
-            // Implement simulation-specific rendering logic (e.g., drawing objects)
-            // This method will be called in the main OnFrameRender of the game
-            // this is temporary, just to test the collision
-            // it phases the objects through the collision eventually
-            // ********implement forces and velocity to make it more realistic and not phase through 
-            //ballMesh1.moveBy(0f, -0.01f, 0f);
-            //ballMesh1.DrawChildrenRecursive();
-            //ballMesh2.DrawChildrenRecursive();
+            // Update the creature visuals from its physics bodies
+            //if (body != null)
+            //{
+            //    body.Update(dt);
+            //}
 
-            //floor.DrawChildrenRecursive();
 
-            //convex1.DrawChildrenRecursive();
-            //convex2.DrawChildrenRecursive();
+            if (isTesting)
+            {
+                worlds[0].ragdollBody.Update(dt);
+                for (int j = 0; j < worlds.Count - 1; j++)
+                {
+                    worlds[j].ragdollBody.Update(dt);
+                }
+            }
+
             foreach (var entity in SceneManager.RenderedEntities)
             {
                 entity.Draw();
             }
-
-            r1.Update(dt);
-            //Console.WriteLine($"ball2 position: {ballMesh2.GetWorldPosition()}");
-
         }
 
         public override void createScene()
         {
+            if (IsReady)
+            {
+                return;
+            }
+
             base.createScene();
 
-            Vector3 color = new Vector3(0.5f, 0.5f, 0.5f);
+            float[] floorVertex =
+                ModelImporter.LoadModel("models/Raw/floor.stl");
 
-            // Set up the initial state of the simulation scene (e.g., create objects, set positions)
-            float[] jointVertex = ModelImporter.LoadModel("models/Raw/joint.stl");
-            float[] boneVertex = ModelImporter.LoadModel("models/Raw/bone.stl");
-            float[] floorVertex = ModelImporter.LoadModel("models/Raw/floor.stl");
-            float[] cubeVertex = ModelImporter.LoadModel("models/Raw/cube.stl");
+            float[] cubeVertex =
+                ModelImporter.LoadModel("models/Raw/cube.stl");
 
+            world.AllowDeactivation = false;
+            PhysicsServer.AllowedWorldStep = true;
 
-
+            // Floor
             RigidBody floorRB = world.CreateRigidBody();
-            floorRB.AddShape(new BoxShape(new JVector(40, 1f, 40)));
+            floorRB.AddShape(new BoxShape(new JVector(120, 1f, 120)));
             floorRB.MotionType = MotionType.Static;
-            floor = new PhysicsObject("floor", shader, floorVertex, this, game, floorRB, new Vector3(1, 1, 1));
-            floor.Scale(2, 0.5f, 2);
+
+            floor = new PhysicsObject(
+                "floor",
+                shader,
+                floorVertex,
+                this,
+                game,
+                floorRB,
+                new Vector3(1, 1, 1)
+            );
+
+            floor.Scale(6, 0.5f, 6);
             floor.setPosition(new Vector3(0, -10, 0));
 
-            RigidBody RB1 = world.CreateRigidBody();
-            RB1.AddShape(new BoxShape(1));
-            RB1.MotionType = MotionType.Dynamic;
-            convex1 = new PhysicsObject("convex1", shader, cubeVertex, this, game, RB1, color);
-            convex1.setMass(29f);
-            convex1.setObeyGravity(true);
-            convex1.Scale(0.5f);
-            convex1.setPosition(5f, 3f, 12f);
+            // Target. Its position is changed directly with the arrow keys,
+            // so the separate target world does not need to be stepped.
+            RigidBody targetRB = targetWorld.CreateRigidBody();
+            targetRB.AddShape(new BoxShape(0.5f));
+            targetRB.MotionType = MotionType.Kinematic;
+            targetRB.AffectedByGravity = false;
 
-            RigidBody RB2 = world.CreateRigidBody();
-            RB2.AddShape(new BoxShape(1));
-            RB2.MotionType = MotionType.Dynamic;
-            convex2 = new PhysicsObject("convex2", shader, cubeVertex, this, game, RB2, new Vector3(0.4f, 1, 0.7f));
-            convex2.setMass(2f);
-            RB2.SetMassInertia(5);
-            convex2.Scale(0.5f);
-            convex2.setObeyGravity(true);
-            convex2.setPosition(5f, 0f, 5f);
-            convex2.setRotation(45, 45, 0);
-            //convex2.setRotation(45, 45, 0);
+            TargetCube = new PhysicsObject("target", shader, cubeVertex, this, game, targetRB, new Vector3(0, 1, 0));
 
+            TargetCube.Scale(0.25f);
+            TargetCube.setPosition(5f, -9f, 12f);
 
-            WorldObject b1 = new WorldObject("b1", shader, boneVertex, this, color);
-            b1.setScale(1f, 0.5f, 0.5f);
-            b1.setRotation(0, 0, 0);
-            bone1 = new Bone(world, b1, new Vector3(0, 5, 10), "b1");
-
-            WorldObject b2 = new WorldObject("b2", shader, boneVertex, this, color);
-            b2.setScale(1f, 0.5f, 0.5f);
-            b2.setRotation(0, 0, 0);
-            Bone bone2 = new Bone(world, b2, new Vector3(b1.GetPosition().X + (b1.GetScale().X * 8) + 1, 5, 10), "b2");
-
-            WorldObject b3 = new WorldObject("b3", shader, boneVertex, this, color);
-            b3.setScale(1f, 0.5f, 0.5f);
-            b3.setRotation(0, 0, 0);
-            Bone bone3 = new Bone(world, b3, new Vector3(b2.GetPosition().X + (b2.GetScale().X * 8) + 10, 5, 10), "b3");
-
-
-            //WorldObject j1 = new WorldObject("j1", shader, jointVertex, this, color);
-            //j1.setScale(0.5f, 0.5f, 0.5f);
-            //j1.setPosition(new Vector3(0, 10, 0));
-
-            WorldObject j1 = new WorldObject("j1", shader, jointVertex, this, color);
-            WorldObject j2 = new WorldObject("j2", shader, jointVertex, this, color);
-            joint1 = new Joint(world, bone1, bone2, j1);
-            Joint joint2 = new Joint(world, bone2, bone3, j2);
-
-            r1 = new RagdollBody(new List<Bone> { bone1, bone2, bone3 }, new List<Joint> { joint1, joint2 });
-
+            worlds.Add(new HeadlessSimulationScene(world, body));
+            
 
             IsReady = true;
+
+            Console.WriteLine("Test scene controls:");
+            Console.WriteLine("Ctrl+N: load creature");
+            Console.WriteLine("Ctrl+O: load neural network");
+            Console.WriteLine("Ctrl+S: save neural network");
+            Console.WriteLine("Ctrl+Shift+S: save creature");
+            Console.WriteLine("Tab: start or stop and reset");
+            Console.WriteLine("Arrow keys: move target");
+            Console.WriteLine("Backspace: remove creature");
+            Console.WriteLine("Escape: return to builder");
         }
 
         public override void destroyScene()
         {
-            // Clean up resources when the simulation scene is destroyed ( dont dispose shaders, dispose object buffers)
             IsReady = false;
 
-            foreach (var entity in new List<WorldObject>(SceneManager.RenderedEntities))
+            foreach (var entity in new List<WorldObject>(
+                SceneManager.RenderedEntities))
             {
-                //entity.mesh.Dispose();
                 entity.Destroy();
-                world.Clear();
-
             }
 
-            // also clear the colliders from the static list
+            worlds.Clear();
+
             world.Clear();
             world.Dispose();
-            SceneManager.CurrentScene?.AllPhysicsObjects.Clear();
 
+            targetWorld.Clear();
+            targetWorld.Dispose();
 
+            AllPhysicsObjects.Clear();
         }
     }
 }

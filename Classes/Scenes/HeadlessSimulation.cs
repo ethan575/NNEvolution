@@ -8,10 +8,8 @@ namespace _3D_Engine.Classes.Scenes
 {
     public sealed class RagdollSelfCollisionFilter : IBroadPhaseFilter
     {
-        // Only bones that share a hinge are allowed to interpenetrate. The previous
-        // version disabled *every* same-creature pair, so limbs passed straight through
-        // the torso and evolution was free to exploit that.
-        private readonly HashSet<long> adjacentPairs = new HashSet<long>();
+        // Only bones that share a hinge do not collide
+        private HashSet<long> adjacentPairs = new HashSet<long>();
 
         public RagdollSelfCollisionFilter(IEnumerable<Bone> bones, IEnumerable<Joint> joints)
         {
@@ -39,7 +37,7 @@ namespace _3D_Engine.Classes.Scenes
             {
                 if (adjacentPairs.Contains(PairKey(shapeA.RigidBody, shapeB.RigidBody)))
                 {
-                    return false;
+                    return false; 
                 }
             }
             return true;

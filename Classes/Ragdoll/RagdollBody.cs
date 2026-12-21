@@ -368,12 +368,11 @@ namespace _3D_Engine.Classes.Ragdoll
             previousCOM = COMPosition;
         }
 
-        /// <summary>
-        /// Builds a stable locomotion frame for the proprioceptive inputs.
+        /// Builds a stable  frame for the proprioceptive inputs.
         /// Yaw is taken from the "head" (the bone furthest above the centre of mass), pitch is
         /// derived from world up, and roll is zeroed so the frame cannot spin around the
         /// head-tail axis. Returns identity when the creature has no vertical extent.
-        /// </summary>
+
         private JQuaternion ComputeBodyFrameOrientation()
         {
             if (Bones == null || Bones.Count == 0)
@@ -432,11 +431,11 @@ namespace _3D_Engine.Classes.Ragdoll
             return float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
         }
 
-        /// <summary>
+
         /// Converts an orthonormal basis whose columns are (right, up, forward) into a
         /// quaternion. Written as an explicit matrix so it cannot depend on the axis
         /// convention of whichever maths library is in play.
-        /// </summary>
+
         private static JQuaternion QuaternionFromAxes(JVector right, JVector up, JVector forward)
         {
             float m00 = right.X, m01 = up.X, m02 = forward.X;
